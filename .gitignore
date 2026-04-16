@@ -1,0 +1,26 @@
+# Build
+build/
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Python
+__pycache__/
+*.pyc
+
+# Tests
+tests/
+
+# ML artifacts (model weights go in GitHub Releases, datasets are too large)
+ml_training/models/*.json
+ml_training/datasets/
+
+# Project notes
+conversation_history.md
+CLAUDE.md
