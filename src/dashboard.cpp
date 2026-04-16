@@ -210,12 +210,21 @@ void Dashboard::draw_alerts() {
 
         attr_t attr = ui_fmt::label_attr(r.label);
         wattron(alert_win_, attr);
-        mvwprintw(alert_win_, i + 2, 1,
-                  "%-12s  %-22s  conf=%.2f  %llupkts",
-                  r.label.c_str(),
-                  dst.c_str(),
-                  static_cast<double>(r.confidence),
-                  static_cast<unsigned long long>(r.stats.packet_count));
+        if (r.anomaly_score > 0.0f) {
+            mvwprintw(alert_win_, i + 2, 1,
+                      "%-12s  %-22s  z=%.1f  %llupkts",
+                      r.label.c_str(),
+                      dst.c_str(),
+                      static_cast<double>(r.anomaly_score),
+                      static_cast<unsigned long long>(r.stats.packet_count));
+        } else {
+            mvwprintw(alert_win_, i + 2, 1,
+                      "%-12s  %-22s  conf=%.2f  %llupkts",
+                      r.label.c_str(),
+                      dst.c_str(),
+                      static_cast<double>(r.confidence),
+                      static_cast<unsigned long long>(r.stats.packet_count));
+        }
         wattroff(alert_win_, attr);
     }
 }
@@ -225,6 +234,8 @@ attr_t ui_fmt::label_attr(const std::string& label) {
         return COLOR_PAIR(PAIR_DDOS) | A_BOLD;
     } else if (label == "port_scan" || label == "botnet") {
         return COLOR_PAIR(PAIR_BOTNET) | A_BOLD;
+    } else if (label == "anomaly") {
+        return COLOR_PAIR(PAIR_DDOS) | A_BOLD;
     } else if (label == "exfiltration" || label == "suspicious") {
         return COLOR_PAIR(PAIR_SUSPICIOUS);
     } else {

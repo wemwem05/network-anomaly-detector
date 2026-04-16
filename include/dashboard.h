@@ -58,6 +58,7 @@ struct ClassificationResult {
     FlowStats   stats;
     std::string label;
     float       confidence;
+    float       anomaly_score = 0.0f;
     std::chrono::steady_clock::time_point classified_at;
 };
 

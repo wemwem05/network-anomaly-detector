@@ -2,23 +2,11 @@
  * main.cpp — Four-threaded packet capture + flow aggregation +
  *            inference + terminal dashboard.
  *
- * Architecture (the full pipeline):
- *
- *   ┌─────────┐  queue1   ┌─────────────┐  queue2   ┌───────────┐  queue3   ┌──────────┐
- *   │ capture │ ────────> │ aggregation │ ────────> │ inference │ ────────> │    UI    │
- *   │ thread  │  10,000   │   thread    │  1,000    │  thread   │  1,000    │  thread  │
- *   └─────────┘ CaptureItem└─────────────┘ ExpiredFlow└───────────┘ ClassResult└──────────┘
- *       │                      │                         │                      │
- *     libpcap              FlowTable              RandomForest              Dashboard
- *     (private)            (private)              (private)                (private)
- *
- *   Each thread owns its heavy state privately — no sharing.
- *   The ONLY shared state is the three queues, which are thread-safe
- *   (mutex + condition variables internally).
- *
- *   Shutdown cascade flows left → right:
- *     Ctrl-C → pcap_breakloop → queue1.shutdown → queue2.shutdown
- *            → queue3.shutdown → all threads drain and exit
+ * Supports two detection modes:
+ *   --learn <seconds>     Learn what "normal" looks like, save baseline profile
+ *   --baseline <path>     Load baseline for anomaly detection (primary classifier)
+ *   --model <path>        Load RandomForest as second-layer attack identifier
+ *   --threshold <float>   Z-score threshold for anomaly (default 3.0)
  *
  * Must be run with sudo.  Ctrl-C to stop.
  */
@@ -26,11 +14,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <csignal>
-#include <cstring>     
+#include <cstring>
 #include <atomic>
 #include <thread>
 #include <chrono>
 #include <utility>
+#include <optional>
 #include <sys/socket.h>
 #include <pcap/pcap.h>
 
@@ -42,6 +31,8 @@
 #include "random_forest.h"
 #include "toy_model.h"
 #include "model_loader.h"
+#include "baseline_model.h"
+#include "baseline_builder.h"
 #include "dashboard.h"
 
 struct CaptureItem {
@@ -167,42 +158,128 @@ static void aggregation_thread(BoundedQueue<CaptureItem>& capture_queue,
                  total_items, final_flows.size());
 }
 
+static void learn_thread(BoundedQueue<ExpiredFlow>& infer_queue,
+                         const std::string& output_path,
+                         int learn_seconds,
+                         std::atomic<bool>& is_running) {
+    BaselineBuilder builder;
+    auto deadline = std::chrono::steady_clock::now()
+                    + std::chrono::seconds(learn_seconds);
+
+    std::fprintf(stderr, "[learn] learning normal traffic for %d seconds...\n",
+                 learn_seconds);
+
+    ExpiredFlow flow;
+    while (infer_queue.pop(flow)) {
+        auto& [key, stats] = flow;
+        auto features = extract_features(key, stats);
+        builder.add_sample(features);
+
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
+        }
+    }
+
+    if (builder.sample_count() == 0) {
+        std::fprintf(stderr, "[learn] no flows observed — baseline not saved\n");
+        is_running.store(false);
+        return;
+    }
+
+    auto baseline = builder.build();
+    baseline.save(output_path);
+
+    std::fprintf(stderr, "[learn] baseline saved: %llu samples, %zu features -> %s\n",
+                 static_cast<unsigned long long>(builder.sample_count()),
+                 baseline.feature_count(), output_path.c_str());
+    is_running.store(false);
+}
+
 static void inference_thread(BoundedQueue<ExpiredFlow>& infer_queue,
                              BoundedQueue<ClassificationResult>& ui_queue,
-                             const std::string& model_path) {
-    RandomForest model = model_path.empty()
-        ? build_toy_model()
-        : load_model(model_path);
+                             const std::string& model_path,
+                             const std::string& baseline_path,
+                             float threshold) {
 
-    std::fprintf(stderr, "[inference] model ready: %zu trees, %d features\n",
-                 model.tree_count(), FEATURE_COUNT);
+    std::optional<BaselineModel> baseline;
+    if (!baseline_path.empty()) {
+        baseline.emplace(BaselineModel::load(baseline_path));
+        std::fprintf(stderr, "[inference] baseline loaded: %llu samples from %s\n",
+                     static_cast<unsigned long long>(baseline->sample_count()),
+                     baseline_path.c_str());
+    }
+
+    std::optional<RandomForest> forest;
+    if (!model_path.empty()) {
+        forest.emplace(load_model(model_path));
+        std::fprintf(stderr, "[inference] forest loaded: %zu trees, %d features\n",
+                     forest->tree_count(), FEATURE_COUNT);
+    } else if (!baseline) {
+        forest.emplace(build_toy_model());
+        std::fprintf(stderr, "[inference] no baseline or model — using toy model\n");
+    }
 
     unsigned long long classified = 0;
-    unsigned long long anomalies = 0;
+    unsigned long long anomalies  = 0;
 
     ExpiredFlow flow;
 
     while (infer_queue.pop(flow)) {
         auto& [key, stats] = flow;
-
         auto features = extract_features(key, stats);
 
-        auto prediction = model.predict(features);
+        float anomaly_score = 0.0f;
+        if (baseline) {
+            anomaly_score = baseline->score(features);
+        }
+
+        std::string label;
+        float confidence;
+
+        if (baseline) {
+            if (anomaly_score > threshold) {
+                if (forest) {
+                    auto pred = forest->predict(features);
+                    if (pred.label != "normal") {
+                        label      = pred.label;
+                        confidence = pred.confidence;
+                    } else {
+                        label      = "anomaly";
+                        confidence = std::min(
+                            anomaly_score / (threshold * 2.0f), 1.0f);
+                    }
+                } else {
+                    label      = "anomaly";
+                    confidence = std::min(
+                        anomaly_score / (threshold * 2.0f), 1.0f);
+                }
+            } else {
+                label      = "normal";
+                confidence = 1.0f - std::min(
+                    anomaly_score / threshold, 1.0f);
+            }
+        } else {
+            auto pred  = forest->predict(features);
+            label      = pred.label;
+            confidence = pred.confidence;
+        }
 
         classified++;
-        if (prediction.label != "normal") {
+        if (label != "normal") {
             anomalies++;
         }
 
         ClassificationResult result;
         result.key           = key;
         result.stats         = std::move(stats);
-        result.label         = std::move(prediction.label);
-        result.confidence    = prediction.confidence;
+        result.label         = std::move(label);
+        result.confidence    = confidence;
+        result.anomaly_score = anomaly_score;
         result.classified_at = std::chrono::steady_clock::now();
 
         if (!ui_queue.push(std::move(result))) {
-            break;  
+            break;
         }
     }
 
@@ -320,8 +397,11 @@ static void ui_thread(BoundedQueue<ClassificationResult>& ui_queue,
 
 int main(int argc, char* argv[]) {
     bool debug_mode = false;
-    std::string model_path;      
-    std::string iface_request;   
+    std::string model_path;
+    std::string iface_request;
+    std::string baseline_path;
+    int  learn_seconds = 0;
+    float threshold    = 3.0f;
 
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--debug") == 0) {
@@ -340,13 +420,49 @@ int main(int argc, char* argv[]) {
                 std::fprintf(stderr, "--interface requires a name\n");
                 return EXIT_FAILURE;
             }
+        } else if (std::strcmp(argv[i], "--learn") == 0) {
+            if (i + 1 < argc) {
+                learn_seconds = std::atoi(argv[++i]);
+                if (learn_seconds <= 0) {
+                    std::fprintf(stderr,
+                                 "--learn requires a positive number of seconds\n");
+                    return EXIT_FAILURE;
+                }
+            } else {
+                std::fprintf(stderr, "--learn requires a duration in seconds\n");
+                return EXIT_FAILURE;
+            }
+        } else if (std::strcmp(argv[i], "--baseline") == 0) {
+            if (i + 1 < argc) {
+                baseline_path = argv[++i];
+            } else {
+                std::fprintf(stderr, "--baseline requires a path argument\n");
+                return EXIT_FAILURE;
+            }
+        } else if (std::strcmp(argv[i], "--threshold") == 0) {
+            if (i + 1 < argc) {
+                threshold = static_cast<float>(std::atof(argv[++i]));
+                if (threshold <= 0.0f) {
+                    std::fprintf(stderr,
+                                 "--threshold requires a positive number\n");
+                    return EXIT_FAILURE;
+                }
+            } else {
+                std::fprintf(stderr, "--threshold requires a value\n");
+                return EXIT_FAILURE;
+            }
         } else {
             std::fprintf(stderr, "Unknown flag: %s\n", argv[i]);
             std::fprintf(stderr,
-                         "Usage: %s [--debug] [--model path] "
-                         "[--interface name]\n", argv[0]);
+                         "Usage: %s [--learn secs] [--baseline path] "
+                         "[--model path] [--threshold float] "
+                         "[--interface name] [--debug]\n", argv[0]);
             return EXIT_FAILURE;
         }
+    }
+
+    if (learn_seconds > 0 && baseline_path.empty()) {
+        baseline_path = "baseline.json";
     }
 
     std::signal(SIGINT, signal_handler);
@@ -435,26 +551,23 @@ int main(int argc, char* argv[]) {
                               std::ref(inference_queue),
                               flow_timeout_us,
                               std::ref(active_flows),
-                              debug_mode);  
+                              debug_mode);
 
-    std::thread t_inference(inference_thread,
+    if (learn_seconds > 0) {
+        std::printf("Learning mode: capturing normal traffic for %d seconds...\n",
+                    learn_seconds);
+        std::printf("Baseline will be saved to: %s\n\n", baseline_path.c_str());
+
+        std::thread t_learn(learn_thread,
                             std::ref(inference_queue),
-                            std::ref(ui_queue),
-                            model_path);
-
-
-    if (debug_mode) {
-        std::printf("Pipeline started (4 threads, debug mode).  "
-                    "Press Ctrl-C to stop.\n\n");
-
-        std::thread t_debug(debug_print_thread, std::ref(ui_queue));
+                            baseline_path,
+                            learn_seconds,
+                            std::ref(running));
 
         while (running.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
 
-        std::printf("\n\nShutting down...\n");
-
         pcap_breakloop(handle);
         capture_queue.shutdown();
         t_capture.join();
@@ -462,34 +575,64 @@ int main(int argc, char* argv[]) {
         inference_queue.shutdown();
         t_aggregation.join();
 
-        ui_queue.shutdown();
-        t_inference.join();
-        t_debug.join();
+        t_learn.join();
 
     } else {
-        std::thread t_ui(ui_thread,
-                         std::ref(ui_queue),
-                         std::ref(capture_queue),
-                         std::ref(inference_queue),
-                         interface_name,
-                         std::cref(running),
-                         std::ref(active_flows));
+        std::thread t_inference(inference_thread,
+                                std::ref(inference_queue),
+                                std::ref(ui_queue),
+                                model_path,
+                                baseline_path,
+                                threshold);
 
-        t_ui.join();
+        if (debug_mode) {
+            std::printf("Pipeline started (4 threads, debug mode).  "
+                        "Press Ctrl-C to stop.\n\n");
 
-        running.store(false);
+            std::thread t_debug(debug_print_thread, std::ref(ui_queue));
 
-        pcap_breakloop(handle);
-        capture_queue.shutdown();
-        t_capture.join();
+            while (running.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
 
-        inference_queue.shutdown();
-        t_aggregation.join();
+            std::printf("\n\nShutting down...\n");
 
-        ui_queue.shutdown();
-        t_inference.join();
+            pcap_breakloop(handle);
+            capture_queue.shutdown();
+            t_capture.join();
 
-        std::fprintf(stderr, "\nShutting down...\n");
+            inference_queue.shutdown();
+            t_aggregation.join();
+
+            ui_queue.shutdown();
+            t_inference.join();
+            t_debug.join();
+
+        } else {
+            std::thread t_ui(ui_thread,
+                             std::ref(ui_queue),
+                             std::ref(capture_queue),
+                             std::ref(inference_queue),
+                             interface_name,
+                             std::cref(running),
+                             std::ref(active_flows));
+
+            t_ui.join();
+
+            running.store(false);
+
+            pcap_breakloop(handle);
+            capture_queue.shutdown();
+            t_capture.join();
+
+            inference_queue.shutdown();
+            t_aggregation.join();
+
+            ui_queue.shutdown();
+            t_inference.join();
+
+            std::fprintf(stderr, "\nShutting down...\n");
+        }
     }
 
     pcap_close(handle);
